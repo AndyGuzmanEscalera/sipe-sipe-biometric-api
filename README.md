@@ -111,6 +111,8 @@ En Linux/macOS: `cp .env.example .env`.
 | `BIOMETRIC_API_TOKEN` | si | (vacio) | Token para `Authorization: Bearer <token>` |
 | `ATTENDANCE_DEFAULT_LIMIT` | no | `500` | Registros devueltos si no se pide `limit` |
 | `ATTENDANCE_MAX_LIMIT` | no | `5000` | Maximo permitido para `limit` |
+| `ATTENDANCE_SNAPSHOT_TTL` | no | `300` | Segundos que vive un snapshot de consulta en memoria |
+| `ATTENDANCE_SNAPSHOT_MAX` | no | `8` | Numero maximo de snapshots simultaneos (eviccion LRU) |
 | `APP_ENV` | no | `production` | Entorno de ejecucion |
 | `LOG_LEVEL` | no | `INFO` | Nivel de log |
 | `BIOMETRIC_ENABLE_DOCS` | no | `false` | Publica `/docs` y `/openapi.json` |
@@ -228,6 +230,7 @@ Filtros opcionales:
 | `ci` | string | Compara contra `user_id`, en texto |
 | `limit` | entero | Maximo `ATTENDANCE_MAX_LIMIT` |
 | `offset` | entero | `>= 0`, por defecto `0` |
+| `snapshot_id` | string | Reutiliza el conjunto de una consulta anterior |
 
 Respuesta:
 
@@ -239,6 +242,7 @@ Respuesta:
   "offset": 0,
   "limit": 500,
   "count": 20,
+  "snapshot_id": "q1nZb0F6c2x8Kk7pQm3w",
   "records": [
     {
       "device_id": "alcaldia-central",
@@ -258,6 +262,45 @@ Respuesta:
 * `total`: registros que cumplen los filtros **antes** de paginar.
 * `count`: registros efectivamente devueltos en la pagina actual.
 * `records`: la pagina actual.
+* `snapshot_id`: conjunto temporal del que proviene la pagina.
+
+#### Paginacion estable (snapshots)
+
+El protocolo del equipo no permite filtrar ni paginar en el servidor: cada
+peticion sin `snapshot_id` **leeria el historico completo otra vez**. Para que
+todas las paginas de una consulta provengan del mismo conjunto:
+
+1. La primera peticion (sin `snapshot_id`) lee el dispositivo **una sola vez**,
+   filtra, ordena de forma determinista y guarda el conjunto en un snapshot
+   temporal en memoria. Devuelve `snapshot_id` y el `total` de ese conjunto.
+2. Las paginas siguientes se piden **reenviando `snapshot_id`** junto con
+   `offset` y `limit`. No vuelven a leer el dispositivo y el `total` permanece
+   exactamente igual:
+
+   ```bash
+   curl -H "Authorization: Bearer $TOKEN" \
+        "https://biometric.sipesipe.gob.bo/attendance?from=2026-11-01&to=2026-11-11&limit=500"
+   # -> { "total": 317, "snapshot_id": "q1nZb0F6c2x8Kk7pQm3w", ... }
+
+   curl -H "Authorization: Bearer $TOKEN" \
+        "https://biometric.sipesipe.gob.bo/attendance?snapshot_id=q1nZb0F6c2x8Kk7pQm3w&limit=500&offset=500"
+   # -> mismo total, sin volver a leer el reloj
+   ```
+
+**Contrato para el consumidor:** guardar el `snapshot_id` de la primera pagina y
+reenviarlo en cada pagina siguiente mientras `offset + count < total`.
+
+* Si el `snapshot_id` no existe, expiro o fue descartado, la API responde `400`
+  con `detail` que empieza por `snapshot_expired`. El consumidor debe repetir la
+  consulta desde la primera pagina.
+* Si se envian filtros distintos a los del snapshot, responde `400` con
+  `snapshot_filter_mismatch`.
+* Los snapshots son **temporales y en memoria**: viven `ATTENDANCE_SNAPSHOT_TTL`
+  segundos (por defecto `300`) y como maximo `ATTENDANCE_SNAPSHOT_MAX` a la vez
+  (por defecto `8`, con eviccion LRU). No hay base de datos y se pierden al
+  reiniciar el proceso.
+* Sin `snapshot_id` la API se comporta como antes: cada peticion crea un
+  snapshot nuevo.
 
 ---
 
@@ -339,6 +382,13 @@ y numero de marcaciones. Es de **solo lectura** y **no se ejecuta automaticament
   el historico completo. Con ~100.000 registros la descarga puede tardar varios
   minutos. El flujo real es: conectar -> descargar historico -> desconectar ->
   normalizar -> filtrar en memoria -> ordenar -> paginar -> responder.
+* **La descarga completa ocurre una vez por consulta, no una vez por pagina.**
+  Gracias a los snapshots (ver seccion 8), las paginas siguientes de la misma
+  consulta se sirven desde memoria sin volver a tocar el reloj. Sin `snapshot_id`
+  cada peticion vuelve a descargar el historico.
+* **Los snapshots son locales al proceso.** No se comparten entre replicas y se
+  pierden al reiniciar. Con varias instancias, el consumidor debe reenviar el
+  `snapshot_id` a la misma instancia o reiniciar la paginacion.
 * **El reloj devuelve hora local sin zona horaria.** Los campos `timestamp`,
   `date` y `time` no llevan offset ni `Z`. Quien consume la API debe saber en que
   zona horaria esta configurado el equipo.
@@ -380,6 +430,9 @@ El resultado es determinista y ordenado de forma ascendente por:
 2. `user_id`
 3. `uid` (solo como desempate)
 4. `record_id` (desempate final, garantiza unicidad del orden)
+
+El snapshot guarda el conjunto **ya ordenado**, de modo que todas las paginas de
+una consulta respetan exactamente este orden.
 
 ---
 
